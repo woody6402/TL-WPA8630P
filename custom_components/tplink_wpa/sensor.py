@@ -165,24 +165,6 @@ class TPLinkStatusSensor(SensorEntity):
                     device.get_firmware_info
                 )
 
-                plc_error = None
-                _LOGGER.debug("Fetching PLC status from TP-Link device %s", self._ip)
-                try:
-                    p = await self._hass.async_add_executor_job(
-                        device.get_plc_device_status
-                    )
-                except TL_WPA4220.TpError as err:
-                    # Some firmware versions intermittently reject this
-                    # endpoint while the rest of the device API still works.
-                    # Do not lose firmware and WLAN status because of it.
-                    p = None
-                    plc_error = str(err)
-                    _LOGGER.warning(
-                        "PLC status unavailable on TP-Link device %s: %s",
-                        self._ip,
-                        err,
-                    )
-
                 _LOGGER.debug("Fetching WLAN status from TP-Link device %s", self._ip)
                 w = await self._hass.async_add_executor_job(
                     device.get_wlan_status
@@ -191,6 +173,38 @@ class TPLinkStatusSensor(SensorEntity):
                 wc = await self._hass.async_add_executor_job(
                     device.get_wifi_clients
                 )
+
+                # Keep the optional PLC endpoint last. Some firmware versions
+                # reject it intermittently while the rest of the device API
+                # remains available. Retry it once in the same session before
+                # exposing PLC data as unavailable.
+                plc_error = None
+                _LOGGER.debug("Fetching PLC status from TP-Link device %s", self._ip)
+                try:
+                    p = await self._hass.async_add_executor_job(
+                        device.get_plc_device_status
+                    )
+                except TL_WPA4220.TpError as first_err:
+                    _LOGGER.debug(
+                        "PLC status request failed on TP-Link device %s; retrying: %s",
+                        self._ip,
+                        first_err,
+                    )
+                    try:
+                        _LOGGER.debug(
+                            "Retrying PLC status from TP-Link device %s", self._ip
+                        )
+                        p = await self._hass.async_add_executor_job(
+                            device.get_plc_device_status
+                        )
+                    except TL_WPA4220.TpError as err:
+                        p = None
+                        plc_error = str(err)
+                        _LOGGER.warning(
+                            "PLC status unavailable on TP-Link device %s after retry: %s",
+                            self._ip,
+                            err,
+                        )
                 return f, p, w, wc, plc_error
 
             fw_data, plc_list, wls_data, wic_list, plc_error = (
