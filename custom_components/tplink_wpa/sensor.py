@@ -127,18 +127,12 @@ class TPLinkStatusSensor(SensorEntity):
             await self._do_update()
 
     def _record_poll_failure(self, error):
-        """Keep the last complete status until two polls fail in a row."""
+        """Track incomplete polls and expose an error after two in a row."""
         self._consecutive_failures += 1
         self._last_failed_poll = datetime.now().isoformat()
         self._last_failed_poll_error = str(error)
-        self._attributes["last_error"] = str(error)
-        self._attributes["consecutive_failures"] = self._consecutive_failures
-        self._attributes["last_failed_poll"] = self._last_failed_poll
-        self._attributes["last_failed_poll_error"] = self._last_failed_poll_error
-
         if self._consecutive_failures >= 2:
             self._state = "error"
-            self._attributes["error"] = str(error)
             _LOGGER.error(
                 "TP-Link device %s failed %s consecutive polls: %s",
                 self._ip,
@@ -148,8 +142,8 @@ class TPLinkStatusSensor(SensorEntity):
             return
 
         _LOGGER.warning(
-            "TP-Link device %s poll failed; retaining the last complete "
-            "status (%s/2): %s",
+            "TP-Link device %s poll was incomplete; updating successful "
+            "data (%s/2): %s",
             self._ip,
             self._consecutive_failures,
             error,
@@ -225,10 +219,6 @@ class TPLinkStatusSensor(SensorEntity):
                 )
             )
 
-            if fetch_errors:
-                self._record_poll_failure("; ".join(fetch_errors))
-                return
-
             now_str = datetime.now().strftime(
                 "%Y-%m-%d %H:%M:%S"
             )
@@ -252,6 +242,12 @@ class TPLinkStatusSensor(SensorEntity):
                 return
 
             self._record_poll_failure(e)
+            self._attributes["last_error"] = str(e)
+            self._attributes["consecutive_failures"] = self._consecutive_failures
+            self._attributes["last_failed_poll"] = self._last_failed_poll
+            self._attributes["last_failed_poll_error"] = self._last_failed_poll_error
+            if self._state == "error":
+                self._attributes["error"] = str(e)
 
         except Exception as e:
 
@@ -264,6 +260,12 @@ class TPLinkStatusSensor(SensorEntity):
                 return
 
             self._record_poll_failure(e)
+            self._attributes["last_error"] = str(e)
+            self._attributes["consecutive_failures"] = self._consecutive_failures
+            self._attributes["last_failed_poll"] = self._last_failed_poll
+            self._attributes["last_failed_poll_error"] = self._last_failed_poll_error
+            if self._state == "error":
+                self._attributes["error"] = str(e)
 
         else:
 
@@ -279,24 +281,58 @@ class TPLinkStatusSensor(SensorEntity):
                     None,
                 )
 
+            previous_status = self._shared.get("status") or {}
             status = {
-                "FirmwareInfo": fw_data,
-                "WlanStatus": wls_data,
-                "WifiClients": wic_list,
-                "PlcDeviceStatus": plc_list,
+                "FirmwareInfo": (
+                    fw_data
+                    if fw_data is not None
+                    else previous_status.get("FirmwareInfo")
+                ),
+                "WlanStatus": (
+                    wls_data
+                    if wls_data is not None
+                    else previous_status.get("WlanStatus")
+                ),
+                "WifiClients": (
+                    wic_list
+                    if wic_list is not None
+                    else previous_status.get("WifiClients")
+                ),
+                "PlcDeviceStatus": (
+                    plc_list
+                    if plc_list is not None
+                    else previous_status.get("PlcDeviceStatus")
+                ),
             }
-            self._consecutive_failures = 0
-            self._state = "connected"
 
             self._attributes = status
             self._attributes["rebooting"] = False
-            self._attributes["last_success"] = datetime.now().isoformat()
-            self._attributes["consecutive_failures"] = 0
+            if fetch_errors:
+                error_summary = "; ".join(fetch_errors)
+                self._record_poll_failure(error_summary)
+                self._attributes["last_error"] = error_summary
+                self._attributes["failed_requests"] = fetch_errors
+                if previous_status.get("last_success"):
+                    self._attributes["last_success"] = previous_status[
+                        "last_success"
+                    ]
+            else:
+                self._consecutive_failures = 0
+                self._state = "connected"
+                self._attributes["last_success"] = datetime.now().isoformat()
+            self._attributes["consecutive_failures"] = self._consecutive_failures
             if self._last_failed_poll:
                 self._attributes["last_failed_poll"] = self._last_failed_poll
                 self._attributes["last_failed_poll_error"] = (
                     self._last_failed_poll_error
                 )
+            if self._state == "error":
+                self._attributes["error"] = self._last_failed_poll_error
+
+            # Use cached values for the registry update when one endpoint
+            # failed, so a partial poll cannot erase known device metadata.
+            fw_data = status["FirmwareInfo"]
+            wls_data = status["WlanStatus"]
 
             self._shared["status"] = status
 
