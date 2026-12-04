@@ -93,6 +93,9 @@ class TPLinkStatusSensor(SensorEntity):
         self._password = password
         self._config_entry = config_entry
         self._shared = shared
+        self._consecutive_failures = 0
+        self._last_failed_poll = None
+        self._last_failed_poll_error = None
 
 
     @property
@@ -122,6 +125,35 @@ class TPLinkStatusSensor(SensorEntity):
         async with _get_poll_lock():
             _LOGGER.debug("Poll lock acquired for TP-Link device %s", self._ip)
             await self._do_update()
+
+    def _record_poll_failure(self, error):
+        """Keep the last complete status until two polls fail in a row."""
+        self._consecutive_failures += 1
+        self._last_failed_poll = datetime.now().isoformat()
+        self._last_failed_poll_error = str(error)
+        self._attributes["last_error"] = str(error)
+        self._attributes["consecutive_failures"] = self._consecutive_failures
+        self._attributes["last_failed_poll"] = self._last_failed_poll
+        self._attributes["last_failed_poll_error"] = self._last_failed_poll_error
+
+        if self._consecutive_failures >= 2:
+            self._state = "error"
+            self._attributes["error"] = str(error)
+            _LOGGER.error(
+                "TP-Link device %s failed %s consecutive polls: %s",
+                self._ip,
+                self._consecutive_failures,
+                error,
+            )
+            return
+
+        _LOGGER.warning(
+            "TP-Link device %s poll failed; retaining the last complete "
+            "status (%s/2): %s",
+            self._ip,
+            self._consecutive_failures,
+            error,
+        )
 
     async def _do_update(self):
         device = None
@@ -160,59 +192,42 @@ class TPLinkStatusSensor(SensorEntity):
             _LOGGER.debug("Login succeeded for TP-Link device %s", self._ip)
 
             async def _fetch_all():
-                _LOGGER.debug("Fetching firmware info from TP-Link device %s", self._ip)
-                f = await self._hass.async_add_executor_job(
-                    device.get_firmware_info
-                )
+                errors = []
 
-                _LOGGER.debug("Fetching WLAN status from TP-Link device %s", self._ip)
-                w = await self._hass.async_add_executor_job(
-                    device.get_wlan_status
-                )
-                _LOGGER.debug("Fetching Wi-Fi clients from TP-Link device %s", self._ip)
-                wc = await self._hass.async_add_executor_job(
-                    device.get_wifi_clients
-                )
-
-                # Keep the optional PLC endpoint last. Some firmware versions
-                # reject it intermittently while the rest of the device API
-                # remains available. Retry it once in the same session before
-                # exposing PLC data as unavailable.
-                plc_error = None
-                _LOGGER.debug("Fetching PLC status from TP-Link device %s", self._ip)
-                try:
-                    p = await self._hass.async_add_executor_job(
-                        device.get_plc_device_status
-                    )
-                except TL_WPA4220.TpError as first_err:
+                async def _fetch(name, request):
                     _LOGGER.debug(
-                        "PLC status request failed on TP-Link device %s; retrying: %s",
-                        self._ip,
-                        first_err,
+                        "Fetching %s from TP-Link device %s", name, self._ip
                     )
                     try:
+                        return await self._hass.async_add_executor_job(request)
+                    except Exception as err:
+                        errors.append(f"{name}: {err}")
                         _LOGGER.debug(
-                            "Retrying PLC status from TP-Link device %s", self._ip
-                        )
-                        p = await self._hass.async_add_executor_job(
-                            device.get_plc_device_status
-                        )
-                    except TL_WPA4220.TpError as err:
-                        p = None
-                        plc_error = str(err)
-                        _LOGGER.warning(
-                            "PLC status unavailable on TP-Link device %s after retry: %s",
+                            "%s request failed on TP-Link device %s; "
+                            "continuing with the remaining requests: %s",
+                            name,
                             self._ip,
                             err,
                         )
-                return f, p, w, wc, plc_error
+                        return None
 
-            fw_data, plc_list, wls_data, wic_list, plc_error = (
+                f = await _fetch("firmware info", device.get_firmware_info)
+                w = await _fetch("WLAN status", device.get_wlan_status)
+                wc = await _fetch("Wi-Fi clients", device.get_wifi_clients)
+                # Keep PLC last, but treat it as part of a complete poll.
+                p = await _fetch("PLC status", device.get_plc_device_status)
+                return f, p, w, wc, errors
+
+            fw_data, plc_list, wls_data, wic_list, fetch_errors = (
                 await asyncio.wait_for(
                     _fetch_all(),
                     timeout=60,
                 )
             )
+
+            if fetch_errors:
+                self._record_poll_failure("; ".join(fetch_errors))
+                return
 
             now_str = datetime.now().strftime(
                 "%Y-%m-%d %H:%M:%S"
@@ -236,29 +251,7 @@ class TPLinkStatusSensor(SensorEntity):
                 )
                 return
 
-            ignore_codes = {
-                "decode-error",
-                "empty-decrypted-response",
-                "missing-data",
-            }
-
-            if getattr(e, "error_code", None) in ignore_codes:
-                self._attributes["last_error"] = str(e)
-
-                _LOGGER.debug(
-                    "Ignoring transient TP-Link error on %s: %s",
-                    self._ip,
-                    e,
-                )
-                return
-
-            self._state = "error"
-            self._attributes = {"error": str(e)}
-
-            _LOGGER.error(
-                "Error during data retrieval: %s",
-                e,
-            )
+            self._record_poll_failure(e)
 
         except Exception as e:
 
@@ -270,13 +263,7 @@ class TPLinkStatusSensor(SensorEntity):
                 )
                 return
 
-            self._state = "error"
-            self._attributes = {"error": str(e)}
-
-            _LOGGER.error(
-                "Error during data retrieval: %s",
-                e,
-            )
+            self._record_poll_failure(e)
 
         else:
 
@@ -298,18 +285,18 @@ class TPLinkStatusSensor(SensorEntity):
                 "WifiClients": wic_list,
                 "PlcDeviceStatus": plc_list,
             }
-            if plc_error:
-                status["PlcDeviceStatusError"] = plc_error
-
+            self._consecutive_failures = 0
             self._state = "connected"
 
             self._attributes = status
             self._attributes["rebooting"] = False
-
-            self._attributes.pop(
-                "last_error",
-                None,
-            )
+            self._attributes["last_success"] = datetime.now().isoformat()
+            self._attributes["consecutive_failures"] = 0
+            if self._last_failed_poll:
+                self._attributes["last_failed_poll"] = self._last_failed_poll
+                self._attributes["last_failed_poll_error"] = (
+                    self._last_failed_poll_error
+                )
 
             self._shared["status"] = status
 
