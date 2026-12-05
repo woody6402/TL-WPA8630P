@@ -93,9 +93,17 @@ class TPLinkStatusSensor(SensorEntity):
         self._password = password
         self._config_entry = config_entry
         self._shared = shared
-        self._consecutive_failures = 0
+        self._login_failures = 0
+        self._empty_poll_failures = 0
+        self._request_failures = {
+            "firmware": 0,
+            "wlan": 0,
+            "wifi_clients": 0,
+            "plc": 0,
+        }
         self._last_failed_poll = None
         self._last_failed_poll_error = None
+        self._last_failed_requests = []
 
 
     @property
@@ -126,31 +134,71 @@ class TPLinkStatusSensor(SensorEntity):
             _LOGGER.debug("Poll lock acquired for TP-Link device %s", self._ip)
             await self._do_update()
 
-    def _record_poll_failure(self, error):
-        """Track incomplete polls and expose an error after two in a row."""
-        self._consecutive_failures += 1
+    def _record_failed_poll(self, errors, successful_requests):
+        """Track failures without treating a partial response as offline."""
         self._last_failed_poll = datetime.now().isoformat()
-        self._last_failed_poll_error = str(error)
-        if self._consecutive_failures >= 2:
+        self._last_failed_requests = errors
+        self._last_failed_poll_error = "; ".join(
+            f"{error['request']}: {error['error']}" for error in errors
+        )
+
+        if successful_requests == 0:
+            self._empty_poll_failures += 1
+        else:
+            self._empty_poll_failures = 0
+
+        if self._empty_poll_failures >= 2:
             self._state = "error"
             _LOGGER.error(
-                "TP-Link device %s failed %s consecutive polls: %s",
+                "TP-Link device %s returned no data for %s consecutive polls: %s",
                 self._ip,
-                self._consecutive_failures,
-                error,
+                self._empty_poll_failures,
+                self._last_failed_poll_error,
             )
             return
 
         _LOGGER.warning(
-            "TP-Link device %s poll was incomplete; updating successful "
-            "data (%s/2): %s",
+            "TP-Link device %s poll was incomplete; %s data request(s) "
+            "succeeded: %s",
             self._ip,
-            self._consecutive_failures,
-            error,
+            successful_requests,
+            self._last_failed_poll_error,
         )
+
+    def _record_login_failure(self, error):
+        """Mark the device offline only after two failed logins."""
+        self._login_failures += 1
+        self._record_failed_poll(
+            [
+                {
+                    "key": "login",
+                    "request": "login",
+                    "error": str(error),
+                    "consecutive_failures": self._login_failures,
+                    "invalidated": False,
+                }
+            ],
+            0,
+        )
+        if self._login_failures >= 2:
+            self._state = "error"
+
+    def _add_diagnostics(self, attributes):
+        """Add poll health details to the status sensor attributes."""
+        attributes["login_consecutive_failures"] = self._login_failures
+        attributes["empty_poll_consecutive_failures"] = self._empty_poll_failures
+        attributes["request_failure_counts"] = dict(self._request_failures)
+        attributes["invalid_data_sets"] = [
+            key for key, count in self._request_failures.items() if count >= 2
+        ]
+        if self._last_failed_poll:
+            attributes["last_failed_poll"] = self._last_failed_poll
+            attributes["last_failed_poll_error"] = self._last_failed_poll_error
+            attributes["last_failed_requests"] = self._last_failed_requests
 
     async def _do_update(self):
         device = None
+        login_succeeded = False
 
         rebooting = (
             self._hass.data
@@ -183,19 +231,23 @@ class TPLinkStatusSensor(SensorEntity):
                 device.login,
                 self._password,
             )
+            login_succeeded = True
+            self._login_failures = 0
             _LOGGER.debug("Login succeeded for TP-Link device %s", self._ip)
 
             async def _fetch_all():
                 errors = []
 
-                async def _fetch(name, request):
+                async def _fetch(key, name, request):
                     _LOGGER.debug(
                         "Fetching %s from TP-Link device %s", name, self._ip
                     )
                     try:
                         return await self._hass.async_add_executor_job(request)
                     except Exception as err:
-                        errors.append(f"{name}: {err}")
+                        errors.append(
+                            {"key": key, "request": name, "error": str(err)}
+                        )
                         _LOGGER.debug(
                             "%s request failed on TP-Link device %s; "
                             "continuing with the remaining requests: %s",
@@ -205,11 +257,15 @@ class TPLinkStatusSensor(SensorEntity):
                         )
                         return None
 
-                f = await _fetch("firmware info", device.get_firmware_info)
-                w = await _fetch("WLAN status", device.get_wlan_status)
-                wc = await _fetch("Wi-Fi clients", device.get_wifi_clients)
+                f = await _fetch(
+                    "firmware", "firmware info", device.get_firmware_info
+                )
+                w = await _fetch("wlan", "WLAN status", device.get_wlan_status)
+                wc = await _fetch(
+                    "wifi_clients", "Wi-Fi clients", device.get_wifi_clients
+                )
                 # Keep PLC last, but treat it as part of a complete poll.
-                p = await _fetch("PLC status", device.get_plc_device_status)
+                p = await _fetch("plc", "PLC status", device.get_plc_device_status)
                 return f, p, w, wc, errors
 
             fw_data, plc_list, wls_data, wic_list, fetch_errors = (
@@ -241,11 +297,9 @@ class TPLinkStatusSensor(SensorEntity):
                 )
                 return
 
-            self._record_poll_failure(e)
+            self._record_login_failure(e)
             self._attributes["last_error"] = str(e)
-            self._attributes["consecutive_failures"] = self._consecutive_failures
-            self._attributes["last_failed_poll"] = self._last_failed_poll
-            self._attributes["last_failed_poll_error"] = self._last_failed_poll_error
+            self._add_diagnostics(self._attributes)
             if self._state == "error":
                 self._attributes["error"] = str(e)
 
@@ -259,11 +313,23 @@ class TPLinkStatusSensor(SensorEntity):
                 )
                 return
 
-            self._record_poll_failure(e)
+            if not login_succeeded:
+                self._record_login_failure(e)
+            else:
+                self._record_failed_poll(
+                    [
+                        {
+                            "key": "poll",
+                            "request": "poll",
+                            "error": str(e),
+                            "consecutive_failures": 0,
+                            "invalidated": False,
+                        }
+                    ],
+                    0,
+                )
             self._attributes["last_error"] = str(e)
-            self._attributes["consecutive_failures"] = self._consecutive_failures
-            self._attributes["last_failed_poll"] = self._last_failed_poll
-            self._attributes["last_failed_poll_error"] = self._last_failed_poll_error
+            self._add_diagnostics(self._attributes)
             if self._state == "error":
                 self._attributes["error"] = str(e)
 
@@ -282,50 +348,56 @@ class TPLinkStatusSensor(SensorEntity):
                 )
 
             previous_status = self._shared.get("status") or {}
-            status = {
-                "FirmwareInfo": (
-                    fw_data
-                    if fw_data is not None
-                    else previous_status.get("FirmwareInfo")
-                ),
-                "WlanStatus": (
-                    wls_data
-                    if wls_data is not None
-                    else previous_status.get("WlanStatus")
-                ),
-                "WifiClients": (
-                    wic_list
-                    if wic_list is not None
-                    else previous_status.get("WifiClients")
-                ),
-                "PlcDeviceStatus": (
-                    plc_list
-                    if plc_list is not None
-                    else previous_status.get("PlcDeviceStatus")
-                ),
+            results = {
+                "firmware": ("FirmwareInfo", fw_data),
+                "wlan": ("WlanStatus", wls_data),
+                "wifi_clients": ("WifiClients", wic_list),
+                "plc": ("PlcDeviceStatus", plc_list),
             }
+            errors_by_key = {error["key"]: error for error in fetch_errors}
+            status = {}
+            failed_requests = []
+            successful_requests = 0
+
+            for key, (status_key, value) in results.items():
+                if key not in errors_by_key:
+                    self._request_failures[key] = 0
+                    status[status_key] = value
+                    successful_requests += 1
+                    continue
+
+                self._request_failures[key] += 1
+                error = errors_by_key[key]
+                error["consecutive_failures"] = self._request_failures[key]
+                error["invalidated"] = self._request_failures[key] >= 2
+                failed_requests.append(error)
+                status[status_key] = (
+                    None
+                    if error["invalidated"]
+                    else previous_status.get(status_key)
+                )
 
             self._attributes = status
             self._attributes["rebooting"] = False
             if fetch_errors:
-                error_summary = "; ".join(fetch_errors)
-                self._record_poll_failure(error_summary)
-                self._attributes["last_error"] = error_summary
-                self._attributes["failed_requests"] = fetch_errors
+                self._record_failed_poll(failed_requests, successful_requests)
+                self._attributes["last_error"] = self._last_failed_poll_error
+                self._attributes["failed_requests"] = failed_requests
                 if previous_status.get("last_success"):
                     self._attributes["last_success"] = previous_status[
                         "last_success"
                     ]
+
+                # A device is reachable when login succeeded and at least one
+                # endpoint answered.  A transient failure of another endpoint
+                # must not make the overall status sensor report ``error``.
+                if successful_requests:
+                    self._state = "connected"
             else:
-                self._consecutive_failures = 0
+                self._empty_poll_failures = 0
                 self._state = "connected"
                 self._attributes["last_success"] = datetime.now().isoformat()
-            self._attributes["consecutive_failures"] = self._consecutive_failures
-            if self._last_failed_poll:
-                self._attributes["last_failed_poll"] = self._last_failed_poll
-                self._attributes["last_failed_poll_error"] = (
-                    self._last_failed_poll_error
-                )
+            self._add_diagnostics(self._attributes)
             if self._state == "error":
                 self._attributes["error"] = self._last_failed_poll_error
 
@@ -659,6 +731,11 @@ class WifiClientsTotalSensor(_DerivedBase):
         return "mdi:account-multiple"
 
     def _compute_state(self, status):
+        if status.get("WifiClients") is None:
+            self._state = None
+            self._attrs.clear()
+            return
+
         clients = self._clients_for(status, None)
         self._state = len(clients)
 
@@ -678,6 +755,11 @@ class WifiClients24Sensor(_DerivedBase):
         return "mdi:wifi"
 
     def _compute_state(self, status):
+        if status.get("WifiClients") is None:
+            self._state = None
+            self._attrs.clear()
+            return
+
         clients = self._clients_for(status, "2.4")
         self._state = len(clients)
 
@@ -697,6 +779,11 @@ class WifiClients5Sensor(_DerivedBase):
         return "mdi:wifi"
 
     def _compute_state(self, status):
+        if status.get("WifiClients") is None:
+            self._state = None
+            self._attrs.clear()
+            return
+
         clients = self._clients_for(status, "5")
         self._state = len(clients)
 
@@ -717,6 +804,10 @@ class WifiClientsWithIpSensor(_DerivedBase):
 
     def _compute_state(self, status):
         clients = status.get("WifiClients")
+        if clients is None:
+            self._state = None
+            return
+
         clients = clients if isinstance(clients, list) else []
 
         def has_ip(c):
@@ -913,7 +1004,11 @@ class Wifi24EnabledBinary(_DerivedBinaryBase):
         return BinarySensorDeviceClass.CONNECTIVITY
 
     def _compute_on(self, status):
-        wls = status.get("WlanStatus") or {}
+        wls = status.get("WlanStatus")
+        if wls is None:
+            self._is_on = None
+            return
+
         self._is_on = str(wls.get("wireless_2g_enable", "")).lower() == "on"
 
 
@@ -923,6 +1018,10 @@ class Wifi5EnabledBinary(_DerivedBinaryBase):
         return BinarySensorDeviceClass.CONNECTIVITY
 
     def _compute_on(self, status):
-        wls = status.get("WlanStatus") or {}
+        wls = status.get("WlanStatus")
+        if wls is None:
+            self._is_on = None
+            return
+
         self._is_on = str(wls.get("wireless_5g_enable", "")).lower() == "on"
 
