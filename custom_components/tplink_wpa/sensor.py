@@ -238,24 +238,54 @@ class TPLinkStatusSensor(SensorEntity):
             async def _fetch_all():
                 errors = []
 
-                async def _fetch(key, name, request):
-                    _LOGGER.debug(
-                        "Fetching %s from TP-Link device %s", name, self._ip
-                    )
-                    try:
-                        return await self._hass.async_add_executor_job(request)
-                    except Exception as err:
-                        errors.append(
-                            {"key": key, "request": name, "error": str(err)}
-                        )
-                        _LOGGER.debug(
-                            "%s request failed on TP-Link device %s; "
-                            "continuing with the remaining requests: %s",
-                            name,
-                            self._ip,
-                            err,
-                        )
-                        return None
+                async def _fetch(key, name, request, retry_once=False):
+                    attempts = 2 if retry_once else 1
+                    for attempt in range(1, attempts + 1):
+                        if attempt == 1:
+                            _LOGGER.debug(
+                                "Fetching %s from TP-Link device %s",
+                                name,
+                                self._ip,
+                            )
+                        else:
+                            _LOGGER.debug(
+                                "Retrying %s from TP-Link device %s (attempt %s/%s)",
+                                name,
+                                self._ip,
+                                attempt,
+                                attempts,
+                            )
+                        try:
+                            result = await self._hass.async_add_executor_job(request)
+                            if attempt > 1:
+                                _LOGGER.debug(
+                                    "%s retry succeeded on TP-Link device %s",
+                                    name,
+                                    self._ip,
+                                )
+                            return result
+                        except Exception as err:
+                            if attempt < attempts:
+                                _LOGGER.debug(
+                                    "%s request failed on TP-Link device %s; "
+                                    "retrying immediately: %s",
+                                    name,
+                                    self._ip,
+                                    err,
+                                )
+                                continue
+
+                            errors.append(
+                                {"key": key, "request": name, "error": str(err)}
+                            )
+                            _LOGGER.debug(
+                                "%s request failed on TP-Link device %s; "
+                                "continuing with the remaining requests: %s",
+                                name,
+                                self._ip,
+                                err,
+                            )
+                            return None
 
                 f = await _fetch(
                     "firmware", "firmware info", device.get_firmware_info
@@ -264,8 +294,14 @@ class TPLinkStatusSensor(SensorEntity):
                 wc = await _fetch(
                     "wifi_clients", "Wi-Fi clients", device.get_wifi_clients
                 )
-                # Keep PLC last, but treat it as part of a complete poll.
-                p = await _fetch("plc", "PLC status", device.get_plc_device_status)
+                # Keep PLC last. Some firmware rejects the first PLC request in
+                # an otherwise valid session, so retry it once immediately.
+                p = await _fetch(
+                    "plc",
+                    "PLC status",
+                    device.get_plc_device_status,
+                    retry_once=True,
+                )
                 return f, p, w, wc, errors
 
             fw_data, plc_list, wls_data, wic_list, fetch_errors = (
