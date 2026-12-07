@@ -27,6 +27,10 @@ SCAN_INTERVAL = timedelta(minutes=2)
 PLC_DEGRADED_THRESHOLD = 100  # Mbit/s
 
 
+class _SessionRetryRequested(Exception):
+    """Restart a poll with a fresh login session after an early failure."""
+
+
 # Global lock: the WPA8631P (and likely other models) only accept one active
 # session at a time. Without this, two configured devices logging in
 # simultaneously invalidate each other's session, causing empty responses
@@ -132,7 +136,14 @@ class TPLinkStatusSensor(SensorEntity):
         _LOGGER.debug("Polling TP-Link device %s", self._ip)
         async with _get_poll_lock():
             _LOGGER.debug("Poll lock acquired for TP-Link device %s", self._ip)
-            await self._do_update()
+            retry_requested = await self._do_update(retry_session=True)
+            if retry_requested:
+                _LOGGER.debug(
+                    "Restarting TP-Link poll for %s with a fresh session in 1 second",
+                    self._ip,
+                )
+                await asyncio.sleep(1)
+                await self._do_update(retry_session=False)
 
     def _record_failed_poll(self, errors, successful_requests):
         """Track failures without treating a partial response as offline."""
@@ -196,7 +207,7 @@ class TPLinkStatusSensor(SensorEntity):
             attributes["last_failed_poll_error"] = self._last_failed_poll_error
             attributes["last_failed_requests"] = self._last_failed_requests
 
-    async def _do_update(self):
+    async def _do_update(self, retry_session):
         device = None
         login_succeeded = False
 
@@ -238,7 +249,14 @@ class TPLinkStatusSensor(SensorEntity):
             async def _fetch_all():
                 errors = []
 
-                async def _fetch(key, name, request, retry_once=False):
+                async def _fetch(
+                    key,
+                    name,
+                    request,
+                    expected_type,
+                    allow_empty=True,
+                    retry_once=False,
+                ):
                     attempts = 2 if retry_once else 1
                     for attempt in range(1, attempts + 1):
                         if attempt == 1:
@@ -257,6 +275,16 @@ class TPLinkStatusSensor(SensorEntity):
                             )
                         try:
                             result = await self._hass.async_add_executor_job(request)
+                            if not isinstance(result, expected_type) or (
+                                not allow_empty and not result
+                            ):
+                                expected = expected_type.__name__
+                                raise TL_WPA4220.TpError(
+                                    f"Invalid {name} response: expected "
+                                    f"{'non-empty ' if not allow_empty else ''}"
+                                    f"{expected}, got {type(result).__name__}",
+                                    "invalid-response",
+                                )
                             if attempt > 1:
                                 _LOGGER.debug(
                                     "%s retry succeeded on TP-Link device %s",
@@ -288,11 +316,30 @@ class TPLinkStatusSensor(SensorEntity):
                             return None
 
                 f = await _fetch(
-                    "firmware", "firmware info", device.get_firmware_info
+                    "firmware",
+                    "firmware info",
+                    device.get_firmware_info,
+                    dict,
+                    allow_empty=False,
                 )
-                w = await _fetch("wlan", "WLAN status", device.get_wlan_status)
+                # A failed firmware request has consistently indicated that
+                # this device session will reject the remaining endpoints.
+                # Start a fresh session instead of making three futile calls.
+                if f is None:
+                    return f, None, None, None, errors, True
+
+                w = await _fetch(
+                    "wlan",
+                    "WLAN status",
+                    device.get_wlan_status,
+                    dict,
+                    allow_empty=False,
+                )
                 wc = await _fetch(
-                    "wifi_clients", "Wi-Fi clients", device.get_wifi_clients
+                    "wifi_clients",
+                    "Wi-Fi clients",
+                    device.get_wifi_clients,
+                    list,
                 )
                 # Keep PLC last. Some firmware rejects the first PLC request in
                 # an otherwise valid session, so retry it once immediately.
@@ -300,16 +347,32 @@ class TPLinkStatusSensor(SensorEntity):
                     "plc",
                     "PLC status",
                     device.get_plc_device_status,
+                    list,
                     retry_once=True,
                 )
-                return f, p, w, wc, errors
+                return f, p, w, wc, errors, False
 
-            fw_data, plc_list, wls_data, wic_list, fetch_errors = (
+            (
+                fw_data,
+                plc_list,
+                wls_data,
+                wic_list,
+                fetch_errors,
+                firmware_failed,
+            ) = (
                 await asyncio.wait_for(
                     _fetch_all(),
                     timeout=60,
                 )
             )
+
+            if firmware_failed:
+                firmware_error = next(
+                    error["error"]
+                    for error in fetch_errors
+                    if error["key"] == "firmware"
+                )
+                raise _SessionRetryRequested(firmware_error)
 
             now_str = datetime.now().strftime(
                 "%Y-%m-%d %H:%M:%S"
@@ -323,6 +386,34 @@ class TPLinkStatusSensor(SensorEntity):
                     f"hidden ({now_str})"
                 )
 
+        except _SessionRetryRequested as e:
+
+            if retry_session:
+                _LOGGER.debug(
+                    "Firmware request failed for TP-Link device %s; "
+                    "requesting a fresh poll session: %s",
+                    self._ip,
+                    e,
+                )
+                return True
+
+            self._record_failed_poll(
+                [
+                    {
+                        "key": "poll",
+                        "request": "poll",
+                        "error": f"Firmware request failed after session retry: {e}",
+                        "consecutive_failures": 0,
+                        "invalidated": False,
+                    }
+                ],
+                0,
+            )
+            self._attributes["last_error"] = str(e)
+            self._add_diagnostics(self._attributes)
+            if self._state == "error":
+                self._attributes["error"] = str(e)
+
         except TL_WPA4220.TpError as e:
 
             if rebooting:
@@ -332,6 +423,15 @@ class TPLinkStatusSensor(SensorEntity):
                     e,
                 )
                 return
+
+            if retry_session:
+                _LOGGER.debug(
+                    "Login failed for TP-Link device %s; "
+                    "requesting a fresh poll session: %s",
+                    self._ip,
+                    e,
+                )
+                return True
 
             self._record_login_failure(e)
             self._attributes["last_error"] = str(e)
@@ -348,6 +448,15 @@ class TPLinkStatusSensor(SensorEntity):
                     e,
                 )
                 return
+
+            if not login_succeeded and retry_session:
+                _LOGGER.debug(
+                    "Login failed for TP-Link device %s; "
+                    "requesting a fresh poll session: %s",
+                    self._ip,
+                    e,
+                )
+                return True
 
             if not login_succeeded:
                 self._record_login_failure(e)
