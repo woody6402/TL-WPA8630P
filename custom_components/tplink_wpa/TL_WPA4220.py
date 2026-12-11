@@ -16,7 +16,7 @@ import sys
 import time
 from enum import Enum
 from Crypto.Cipher import AES
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from simplejson.errors import JSONDecodeError
 
 class TL_WPA4220(object):
@@ -30,6 +30,8 @@ class TL_WPA4220(object):
         self._seq = None
         self._e = None
         self._n = None
+        self._legacy_auth = False
+        self._legacy_cookie = None
         self._timeout = 10  # seconds (original code incorrectly used ms)
         self._logger = logging.getLogger(__class__.__name__)
         console_handler = logging.StreamHandler()
@@ -72,7 +74,7 @@ class TL_WPA4220(object):
         ERROR = 'ERROR'
         INFO = 'INFO'
 
-    def login(self, password):
+    def login(self, password, username='admin'):
         if self._password_hash:
             raise self.TpError('Already logged in!')
 
@@ -87,6 +89,20 @@ class TL_WPA4220(object):
         self.logger.debug(f'Using key: {self._key}, iv: {self._iv}')
 
         self._get_rsa_pubkey_seq()
+
+        if self._legacy_auth:
+            # Legacy TP-LINK HTTPD/1.0 web UI truncates password input at 15 chars
+            # and authenticates via Authorization=Basic <user>:<md5(password)> cookie.
+            pw_for_hash = password[:15]
+            self._password_hash = hashlib.md5(pw_for_hash.encode('utf-8')).hexdigest()
+            user_enc = quote(username or 'admin', safe='')
+            self._legacy_cookie = f'Authorization=Basic%20{user_enc}%3A{self._password_hash}'
+            try:
+                self.get_firmware_info()
+            except Exception:
+                self._unset_login_data()
+                raise
+            return
 
         m = hashlib.md5()
         m.update(password.encode('utf-8'))
@@ -360,6 +376,8 @@ class TL_WPA4220(object):
         self._seq = None
         self._e = None
         self._n = None
+        self._legacy_auth = False
+        self._legacy_cookie = None
 
     def _rsa_encrypt(self, plaintext):
         encrypted = ''
@@ -396,14 +414,55 @@ class TL_WPA4220(object):
             raise self.TpError("Something went wrong, couldn't retrieve RSA public key",
                 r.get("errorcode"))
 
-        self._n = int(r["data"]["key"][0], 16)
-        self._e = int(r["data"]["key"][1], 16)
-        self._seq = int(r["data"]["seq"])
+        data = r.get("data") or {}
+        if "key" not in data and "username" in data:
+            self._legacy_auth = True
+            self.logger.debug('Detected legacy Basic+MD5 cookie auth')
+            return
+
+        self._n = int(data["key"][0], 16)
+        self._e = int(data["key"][1], 16)
+        self._seq = int(data["seq"])
 
         self.logger.debug(f'n: {self._n}, e: {self._e}, seq: {self._seq}')
 
     def _encrypted_req(self, path, operation, data={}, extra_headers={}):
         uri = "http://{}/{}".format(self.ip, path)
+        if self._legacy_auth:
+            req_data = dict(data)
+            req_data['operation'] = operation.value
+            headers = {
+                "Host": self.ip,
+                "User-Agent": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:78.0) Gecko/20100101 Firefox/78.0",
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": "http://{}".format(self.ip),
+                "Connection": "close",
+                "Referer": "http://{}/".format(self.ip),
+                "Cookie": self._legacy_cookie or "Authorization=",
+            }
+            headers.update(extra_headers)
+            try:
+                r = requests.post(uri, data=req_data, headers=headers, timeout=self._timeout)
+            except requests.exceptions.ReadTimeout:
+                return None
+            r.raise_for_status()
+            if path == 'admin/logout.htm':
+                return {}
+            resp_json = r.json()
+            if not isinstance(resp_json, dict):
+                raise TL_WPA4220.TpError(
+                    f"Unexpected outer JSON type: {type(resp_json).__name__}",
+                    "invalid-outer-response",
+                )
+            if not resp_json.get("success"):
+                error_code = resp_json.get("errorcode") or resp_json.get("errCode")
+                raise TL_WPA4220.TpError(
+                    f"Request {path} failed: {resp_json!r}",
+                    error_code,
+                )
+            return resp_json.get("data")
         data = dict(data)
         data['operation'] = operation.value
         encoded_data = urlencode(data)
@@ -527,6 +586,8 @@ if __name__ == '__main__':
     parser.add_argument('action', type=str, metavar='action',
         default='show', nargs="?",
         help='Action to perform: [show | led-status | led-off | led-on | reboot]')
+    parser.add_argument('-u', '--username', type=str, metavar='username',
+                        help='Username of the TL-WPA4220 Web interface (default: admin)', default='admin')
     parser.add_argument('-p', '--password', type=str, metavar='password',
                         help='Password of the TL-WPA4220 Web interface (default: admin)', default='admin')
     parser.add_argument('-d', '--debug', action='store_true', default=False)
@@ -537,7 +598,7 @@ if __name__ == '__main__':
         device.logger.setLevel(logging.DEBUG)
 
     try:
-        device.login(args.password)
+        device.login(args.password, username=args.username)
     except TL_WPA4220.TpError as e:
         if e.error_code == 'timeout':
             print("[!] Login failed, password invalid or another device is logged in")

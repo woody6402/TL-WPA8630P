@@ -20,11 +20,13 @@ async def async_setup_entry(
     async_add_entities,
 ) -> None:
     """Set up TP-Link WPA button entities."""
-    ip_address = config_entry.data[CONF_IP_ADDRESS]
-    password = config_entry.data[CONF_PASSWORD]
+    opts = config_entry.options or {}
+    ip_address = opts.get(CONF_IP_ADDRESS) or config_entry.data[CONF_IP_ADDRESS]
+    password = opts.get(CONF_PASSWORD) or config_entry.data[CONF_PASSWORD]
+    username = opts.get("username") or config_entry.data.get("username") or "admin"
 
     async_add_entities(
-        [TPLinkWPARebootButton(hass, config_entry, ip_address, password)]
+        [TPLinkWPARebootButton(hass, config_entry, ip_address, password, username)]
     )
 
 
@@ -42,11 +44,13 @@ class TPLinkWPARebootButton(ButtonEntity):
         config_entry: ConfigEntry,
         ip_address: str,
         password: str,
+        username: str = "admin",
     ) -> None:
         self._hass = hass
         self._config_entry = config_entry
         self._ip_address = ip_address
         self._password = password
+        self._username = username
         self._attr_unique_id = f"{config_entry.entry_id}_{ip_address}_reboot"
 
     @property
@@ -62,4 +66,4 @@ class TPLinkWPARebootButton(ButtonEntity):
     async def async_press(self) -> None:
         """Reboot the TP-Link WPA device."""
         _LOGGER.info("Reboot button pressed for TP-Link WPA device at %s", self._ip_address)
-        await _async_reboot_device(self._hass, self._ip_address, self._password)
+        await _async_reboot_device(self._hass, self._ip_address, self._password, self._username)

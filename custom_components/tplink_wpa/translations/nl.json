@@ -7,6 +7,7 @@
         "description": "Voer de verbindingsgegevens van uw TP-Link WPA powerline-apparaat in.",
         "data": {
           "ip_address": "IP-adres",
+          "username": "Gebruikersnaam",
           "password": "Wachtwoord"
         }
       }
@@ -26,6 +27,7 @@
         "description": "Pas verbindingsgegevens en weergaveopties aan.",
         "data": {
           "ip_address": "IP-adres",
+          "username": "Gebruikersnaam",
           "password": "Wachtwoord",
           "top_n": "Aantal belangrijkste Wi-Fi-clients"
         }
