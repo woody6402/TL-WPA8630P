@@ -7,6 +7,7 @@
         "description": "Gib die Verbindungsdaten für dein TP-Link-WPA-Powerline-Gerät ein.",
         "data": {
           "ip_address": "IP-Adresse",
+          "username": "Benutzername",
           "password": "Passwort"
         }
       }
@@ -26,6 +27,7 @@
         "description": "Verbindungsdaten und Anzeigeoptionen anpassen.",
         "data": {
           "ip_address": "IP-Adresse",
+          "username": "Benutzername",
           "password": "Passwort",
           "top_n": "Anzahl der wichtigsten WLAN-Clients"
         }

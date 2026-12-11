@@ -36,6 +36,7 @@ class TPLinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         schema = vol.Schema({
             vol.Required("ip_address"): str,
+            vol.Optional("username", default="admin"): str,
             vol.Optional("password", default="admin"): str,
         })
 
@@ -59,6 +60,7 @@ class TPLinkOptionsFlowHandler(config_entries.OptionsFlow):
 
         schema = vol.Schema({
             vol.Optional("ip_address", default=str(options.get("ip_address") or data.get("ip_address") or "")): str,
+            vol.Optional("username",   default=str(options.get("username")   or data.get("username")   or "admin")): str,
             vol.Optional("password",   default=str(options.get("password")   or data.get("password")   or "admin")): str,            
             vol.Optional(
                 "top_n",

@@ -46,12 +46,14 @@ def _get_poll_lock() -> asyncio.Lock:
 
 async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entities):
     """Set up sensors for TP-Link WPA powerline device."""
-    ip = config_entry.data["ip_address"]
-    pwd = config_entry.data["password"]
+    options = config_entry.options or {}
+    ip = options.get("ip_address") or config_entry.data["ip_address"]
+    pwd = options.get("password") or config_entry.data["password"]
+    username = options.get("username") or config_entry.data.get("username") or "admin"
 
     shared = {"status": None, "top_n": int((config_entry.options or {}).get("top_n", 12))}
 
-    main = TPLinkStatusSensor(hass, "status", ip, pwd, config_entry, shared)
+    main = TPLinkStatusSensor(hass, "status", ip, pwd, config_entry, shared, username=username)
 
     entities = [
         main,
@@ -87,7 +89,7 @@ class TPLinkStatusSensor(SensorEntity):
     _attr_should_poll = True
     _attr_icon = "mdi:access-point"
 
-    def __init__(self, hass, translation_key, ip, password, config_entry, shared):
+    def __init__(self, hass, translation_key, ip, password, config_entry, shared, username="admin"):
         self._ip = ip
         self._attr_translation_key = translation_key
         self._attr_has_entity_name = True
@@ -95,6 +97,7 @@ class TPLinkStatusSensor(SensorEntity):
         self._attributes = {}
         self._hass = hass
         self._password = password
+        self._username = username
         self._config_entry = config_entry
         self._shared = shared
         self._login_failures = 0
@@ -241,6 +244,7 @@ class TPLinkStatusSensor(SensorEntity):
             await self._hass.async_add_executor_job(
                 device.login,
                 self._password,
+                self._username,
             )
             login_succeeded = True
             self._login_failures = 0

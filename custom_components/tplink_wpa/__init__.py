@@ -76,6 +76,7 @@ async def _async_reboot_device(
     hass: HomeAssistant,
     ip_address: str,
     password: str,
+    username: str = "admin",
 ) -> bool:
     """Reboot one TP-Link WPA device."""
 
@@ -91,6 +92,7 @@ async def _async_reboot_device(
                 await hass.async_add_executor_job(
                     device.login,
                     password,
+                    username,
                 )
 
                 result = await hass.async_add_executor_job(
@@ -182,12 +184,14 @@ async def async_setup_entry(
                 )
 
             for registered_entry in entries:
-                ip_address = registered_entry.data[
+                opts = registered_entry.options or {}
+                ip_address = opts.get(CONF_IP_ADDRESS) or registered_entry.data[
                     CONF_IP_ADDRESS
                 ]
-                password = registered_entry.data[
+                password = opts.get(CONF_PASSWORD) or registered_entry.data[
                     CONF_PASSWORD
                 ]
+                username = opts.get("username") or registered_entry.data.get("username") or "admin"
 
                 _LOGGER.info(
                     "Rebooting TP-Link WPA device at %s",
@@ -198,6 +202,7 @@ async def async_setup_entry(
                     hass,
                     ip_address,
                     password,
+                    username,
                 )
 
         hass.services.async_register(
