@@ -11,6 +11,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import DOMAIN
+from .device import create_device
 from .TL_WPA4220 import TL_WPA4220
 
 _LOGGER = logging.getLogger(__name__)
@@ -38,6 +39,19 @@ REBOOT_SERVICE_SCHEMA = vol.Schema(
         vol.Optional(CONF_IP_ADDRESS): cv.string,
     }
 )
+
+
+async def _async_entry_updated(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+) -> None:
+    """Reload the entry after options or system settings change.
+
+    In particular, Home Assistant creates or removes the entity-platform
+    polling timer while setting up the platform. Reloading is therefore
+    required for a changed polling preference to take effect.
+    """
+    await hass.config_entries.async_reload(entry.entry_id)
 
 def _mark_rebooting(hass: HomeAssistant, ip_address: str) -> None:
     from datetime import datetime, timedelta
@@ -71,7 +85,7 @@ async def _async_reboot_device(
         last_error = None
 
         for attempt in range(1, REBOOT_LOGIN_RETRIES + 1):
-            device = TL_WPA4220(ip_address)
+            device = create_device(ip_address)
 
             try:
                 await hass.async_add_executor_job(
@@ -137,6 +151,10 @@ async def async_setup_entry(
     hass.data[DOMAIN].setdefault(DATA_REBOOTING_UNTIL, {})
 
     hass.data[DOMAIN][DATA_ENTRIES][entry.entry_id] = entry
+
+    entry.async_on_unload(
+        entry.add_update_listener(_async_entry_updated)
+    )
 
     if not hass.data[DOMAIN].get(DATA_SERVICE_REGISTERED):
 
