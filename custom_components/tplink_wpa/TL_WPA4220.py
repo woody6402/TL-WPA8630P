@@ -98,7 +98,12 @@ class TL_WPA4220(object):
             user_enc = quote(username or 'admin', safe='')
             self._legacy_cookie = f'Authorization=Basic%20{user_enc}%3A{self._password_hash}'
             try:
-                self.get_firmware_info()
+                firmware_info = self.get_firmware_info()
+                if not isinstance(firmware_info, dict):
+                    raise self.TpError(
+                        "Legacy authentication verification returned no firmware data",
+                        "invalid-response",
+                    )
             except Exception:
                 self._unset_login_data()
                 raise
@@ -454,7 +459,18 @@ class TL_WPA4220(object):
             r.raise_for_status()
             if path == 'admin/logout.htm':
                 return {}
-            resp_json = r.json()
+            try:
+                resp_json = r.json()
+            except (
+                json.JSONDecodeError,
+                JSONDecodeError,
+                requests.exceptions.JSONDecodeError,
+            ) as err:
+                payload = getattr(r, "text", "")[:300]
+                raise TL_WPA4220.TpError(
+                    f"Failed to decode legacy JSON response: {payload!r}",
+                    "decode-error",
+                ) from err
             if not isinstance(resp_json, dict):
                 raise TL_WPA4220.TpError(
                     f"Unexpected outer JSON type: {type(resp_json).__name__}",

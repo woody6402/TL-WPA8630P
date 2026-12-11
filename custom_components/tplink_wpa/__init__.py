@@ -173,8 +173,10 @@ async def async_setup_entry(
                 entries = [
                     e
                     for e in entries
-                    if e.data.get(CONF_IP_ADDRESS)
-                    == requested_ip
+                    if (
+                        (e.options or {}).get(CONF_IP_ADDRESS)
+                        or e.data.get(CONF_IP_ADDRESS)
+                    ) == requested_ip
                 ]
 
             if not entries:
